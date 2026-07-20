@@ -1,0 +1,7 @@
+sender
+receiver
+*.pyc
+__pycache__/
+playout_log.json
+relay_stats.json
+recv_debug.txt

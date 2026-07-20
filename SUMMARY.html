@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Flaky Network — Solution Summary</title>
+<style>
+body { font-family: 'Segoe UI', sans-serif; max-width: 900px; margin: 40px auto; padding: 0 20px; background: #0d1117; color: #c9d1d9; line-height: 1.6; }
+h1 { color: #58a6ff; border-bottom: 1px solid #30363d; padding-bottom: 10px; }
+h2 { color: #79c0ff; margin-top: 30px; }
+h3 { color: #d2a8ff; }
+code { background: #161b22; padding: 2px 6px; border-radius: 4px; font-size: 0.95em; color: #f0883e; }
+pre { background: #161b22; padding: 16px; border-radius: 8px; overflow-x: auto; border: 1px solid #30363d; }
+pre code { padding: 0; background: none; }
+table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+th, td { border: 1px solid #30363d; padding: 8px 12px; text-align: left; }
+th { background: #161b22; color: #58a6ff; }
+.arch { background: #161b22; padding: 20px; border-radius: 8px; margin: 16px 0; border: 1px solid #30363d; }
+.highlight { color: #3fb950; font-weight: bold; }
+</style>
+</head>
+<body>
+
+<h1>Flaky Network — Solution Summary</h1>
+
+<h2>1. Overall Architecture</h2>
+<div class="arch">
+<pre><code>Harness Source (47010)
+       │
+       ▼
+  ┌─────────┐    ┌───────┐    ┌──────────┐    ┌────────────┐
+  │  SENDER  │──▶│ RELAY  │──▶│ RECEIVER │──▶│   PLAYER   │
+  │ (47010)  │   │(47001) │   │ (47002)  │   │  (47020)   │
+  └─────────┘    └───────┘    └──────────┘    └────────────┘
+       ▲                           │
+       │         ┌───────┐         │
+       └─────────│ RELAY  │◀───────┘
+        (47004)  │(47003) │  NACK feedback
+                 └───────┘
+</code></pre>
+</div>
+
+<h2>2. Design Decisions</h2>
+
+<h3>2.1 Forward Error Correction (FEC) over Retransmission</h3>
+<p>
+The relay introduces 10–80 ms of one-way delay. A retransmission-based scheme (NACK → resend) requires a full round-trip through the relay (2× delay), yielding 40–160 ms RTT — often exceeding the playout deadline for a 20 ms frame interval. Therefore, <strong>proactive FEC</strong> is the primary recovery mechanism.
+</p>
+
+<h3>2.2 XOR Parity with K=2</h3>
+<p>
+Every <code>K=2</code> consecutive original frames are grouped together. After sending both originals, an XOR parity packet is sent. This creates groups of 3 packets where any single loss can be recovered.
+</p>
+<table>
+<tr><th>Parameter</th><th>Value</th><th>Rationale</th></tr>
+<tr><td>Group size (K)</td><td>2</td><td>Smaller groups = higher recovery probability per group</td></tr>
+<tr><td>Redundancy ratio</td><td>1.5× (3 packets per 2 frames)</td><td>Well within 2.0× bandwidth cap</td></tr>
+<tr><td>Recovery capability</td><td>Any 1 loss per group of 3</td><td>P(2+ loss in 3 @ 5%) ≈ 0.7%</td></tr>
+</table>
+
+<h3>2.3 Wire Format</h3>
+<pre><code>| Type (1B) | GroupID (2B BE) | Idx (1B) | OrigSeq (4B BE) | Payload (160B) |
+Total: 168 bytes per packet
+
+Type 0x01 = Original frame
+Type 0x02 = XOR parity packet</code></pre>
+
+<h3>2.4 NACK-based Retransmission (Secondary)</h3>
+<p>
+When FEC cannot recover (2+ losses in a group), the receiver sends a 4-byte NACK (the missing sequence number) through the relay's feedback path. The sender maintains a ring buffer of recent packets for retransmission. This is a best-effort secondary mechanism — the NACK and retransmit both traverse the unreliable relay.
+</p>
+
+<h2>3. System-Level Explanation</h2>
+
+<h3>3.1 Sender</h3>
+<ul>
+<li>Uses <code>poll()</code> to multiplex between incoming frames (port 47010) and NACK feedback (port 47004).</li>
+<li>Immediately forwards each original frame with the wire header to the relay (port 47001).</li>
+<li>Accumulates payloads in a group buffer. After K frames, computes XOR parity and sends it.</li>
+<li>Maintains a ring buffer (<code>MAX_HISTORY=4096</code>) of sent packets for NACK-triggered retransmission.</li>
+<li>All sequence numbers and group IDs use network byte order (big-endian).</li>
+</ul>
+
+<h3>3.2 Receiver</h3>
+<ul>
+<li><strong>Jitter buffer</strong>: A static array of 8192 slots indexed by <code>seq % JBUF_SZ</code>. Each slot stores the presence flag, sequence number, and 160-byte payload.</li>
+<li><strong>Deduplication</strong>: Before storing, checks if the slot already contains the same sequence number.</li>
+<li><strong>FEC recovery</strong>: Tracks FEC groups (which originals and parity have arrived). When exactly K−1 originals + parity are present, XORs them to recover the missing frame.</li>
+<li><strong>Timer-driven playout</strong>: Uses <code>clock_gettime(CLOCK_REALTIME)</code> to output frames 2 ms before their deadline (<code>t0 + delay_ms + i×20ms</code>). The 2 ms margin ensures the packet reaches the player before the deadline.</li>
+<li><strong>Non-blocking receive</strong>: Uses <code>poll()</code> with short timeouts (≤5 ms) to interleave packet reception with playout timing.</li>
+</ul>
+
+<h3>3.3 Buffer Ownership</h3>
+<ul>
+<li>The sender owns the FEC group buffer (cleared after parity is sent) and the retransmit ring buffer.</li>
+<li>The receiver owns the jitter buffer (slots cleared after playout) and the FEC group tracking array.</li>
+<li>All buffers are statically allocated — no dynamic memory allocation needed.</li>
+</ul>
+
+<h3>3.4 Network Byte Order</h3>
+<p>
+All multi-byte fields in the wire format (GroupID, OrigSeq) are encoded in big-endian, matching the harness's <code>!I</code> (struct.pack) format. The sender and receiver manually encode/decode bytes to avoid alignment issues.
+</p>
+
+<h2>4. Implementation Details</h2>
+
+<table>
+<tr><th>Component</th><th>Detail</th></tr>
+<tr><td>Language</td><td>C (C11)</td></tr>
+<tr><td>Build</td><td><code>make</code> → <code>./sender</code> + <code>./receiver</code></td></tr>
+<tr><td>Sockets</td><td>UDP only, <code>AF_INET</code>, localhost</td></tr>
+<tr><td>Timing</td><td><code>clock_gettime(CLOCK_REALTIME)</code> for sub-ms precision</td></tr>
+<tr><td>Multiplexing</td><td><code>poll()</code> with short timeouts</td></tr>
+<tr><td>Memory</td><td>All static — no malloc/free</td></tr>
+<tr><td>Dependencies</td><td>Standard C library only</td></tr>
+</table>
+
+<h2>5. Tradeoffs</h2>
+<ul>
+<li><strong>K=2 vs K=3</strong>: K=2 gives 1.5× overhead (vs 1.33×) but dramatically improves recovery: P(unrecoverable) drops from ~1.4% to ~0.7% at 5% loss.</li>
+<li><strong>Playout margin</strong>: 2 ms early playout trades a tiny amount of jitter absorption for reliable on-time delivery.</li>
+<li><strong>NACK bandwidth</strong>: Each NACK is only 4 bytes, contributing negligible overhead.</li>
+</ul>
+
+</body>
+</html>
